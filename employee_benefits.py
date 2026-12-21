@@ -651,12 +651,22 @@ class EmployeeBenefitsApp:
         if field_type == "date":
             if DateEntry is None:
                 return ttk.Entry(parent, textvariable=var, width=36)
-            return DateEntry(
+            widget = DateEntry(
                 parent,
                 textvariable=var,
                 date_pattern="yyyy-mm-dd",
                 width=33,
             )
+            if tab_key == "admin" and field_key == "termination_date":
+                validate_date = widget.cget("validatecommand")
+                # DateEntry otherwise restores the previous date on focus loss.
+                widget.configure(
+                    validatecommand=(
+                        widget.register(lambda value: not value.strip() or widget.tk.call(validate_date)),
+                        "%P",
+                    )
+                )
+            return widget
 
         return ttk.Entry(parent, textvariable=var, width=36)
 

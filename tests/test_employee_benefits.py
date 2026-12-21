@@ -1,3 +1,4 @@
+import json
 import tkinter as tk
 
 import pytest
@@ -85,6 +86,10 @@ def test_employee_autosuggest_requires_minimum_chars(app):
     instance, root = app
     combo = instance.tabs["time_off"].form_widgets["employee_name"]
     var = instance.tabs["time_off"].form_vars["employee_name"]
+    root.deiconify()
+    root.update()
+    combo.focus_force()
+    root.update()
 
     var.set("Jane")
     combo.event_generate("<KeyRelease>")
@@ -124,6 +129,63 @@ def test_admin_status_defaults_to_active(app):
     instance, _root = app
     instance._clear_form("admin", refresh=False)
     assert instance.tabs["admin"].form_vars["status"].get() == "Active"
+
+
+@pytest.fixture(params=["calendar", "entry"])
+def admin_date_app(request, monkeypatch):
+    if request.param == "calendar":
+        if eb.DateEntry is None:
+            pytest.skip("tkcalendar is not installed")
+    else:
+        monkeypatch.setattr(eb, "DateEntry", None)
+    return request.getfixturevalue("app")
+
+
+@pytest.mark.parametrize("termination_date", ["", "   ", "2026-06-01"])
+def test_admin_update_termination_date_persists(admin_date_app, termination_date):
+    instance, root = admin_date_app
+    record = instance.store["admin"][0]
+    record_id = record["id"]
+    record.update(
+        hire_date="2020-01-01", termination_date="2025-12-01", active=False
+    )
+    instance._save_store()
+    tab = instance.tabs["admin"]
+    tab.form_vars["status"].set("Inactive")
+    instance._refresh_tab("admin")
+    tab.tree.selection_set(record_id)
+    root.update()
+    instance._populate_form_from_selection("admin")
+
+    widget = tab.form_widgets["termination_date"]
+    # Run focus-out validation explicitly while the test window is withdrawn.
+    assert widget.validate()
+    widget.delete(0, tk.END)
+    widget.insert(0, termination_date)
+    assert widget.validate()
+    root.update()
+    assert tab.form_vars["termination_date"].get().strip() == termination_date.strip()
+
+    tab.form_vars["status"].set("Active")
+    tab.form_vars["title"].set("Rehired Driver")
+    instance._update_record("admin")
+
+    with open(instance.data_store_path, encoding="utf-8") as file:
+        saved = json.load(file)
+    for store in (instance.store, saved, instance._load_store()):
+        updated = next(row for row in store["admin"] if row["id"] == record_id)
+        assert updated["termination_date"] == termination_date.strip()
+        assert updated["active"] is True
+        assert updated["title"] == "Rehired Driver"
+        assert updated["hire_date"] == "2020-01-01"
+
+    instance.store = instance._load_store()
+    instance._refresh_tab("admin")
+    tab.tree.selection_set(record_id)
+    root.update()
+    instance._populate_form_from_selection("admin")
+    assert widget.validate()
+    assert tab.form_vars["termination_date"].get() == termination_date.strip()
 
 
 def test_admin_clear_button_clears_all_fields(app):

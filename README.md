@@ -72,6 +72,8 @@ The GUI includes these tabs:
   - Employee IDs auto-increment from `001` and remain unique
   - Title uses an editable dropdown (choose an existing title or type a new one)
   - Status dropdown supports `Active`, `Inactive`, and `All` for filtering/search
+  - To rehire an employee, select their row, set Status to `Active`, erase the
+    Termination Date, and click **Update**. The date stays blank after restarting.
   - Includes **Driver List** export for active employees with title `Driver`
   - Import/export CSV and XLSX, plus downloadable templates
 - **Settings**
