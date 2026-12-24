@@ -9,22 +9,15 @@ import employee_benefits as eb
 @pytest.fixture
 def app(tmp_path, monkeypatch):
     """Create an isolated app instance using a temporary datastore."""
-    data_path = tmp_path / "employee_benefits_records.json"
-    monkeypatch.setattr(eb, "DATA_STORE_PATH", str(data_path))
-    monkeypatch.setattr(
-        eb,
-        "load_employee_details_seed",
-        lambda: [
-            {
-                "name": "Janet Employee",
-                "2026": {"salary": 78000},
-            },
-            {
-                "name": "Jordan Example",
-                "2026": {"salary": 68000},
-            },
-        ],
-    )
+    data_path = tmp_path / "employee_benefits_records_private.json"
+    monkeypatch.setattr(eb, "PRIVATE_DATA_STORE_PATH", str(data_path))
+    monkeypatch.setattr(eb, "PUBLIC_DATA_STORE_PATH", str(tmp_path / "public.json"))
+    store = eb.make_default_store()
+    store["admin"] = [
+        {"id": "janet", "employee_name": "Janet Employee", "pay_type": "Salary", "pay": 78000},
+        {"id": "jordan", "employee_name": "Jordan Example", "pay_type": "Salary", "pay": 68000},
+    ]
+    data_path.write_text(json.dumps(store), encoding="utf-8")
     monkeypatch.setattr(eb.messagebox, "showinfo", lambda *args, **kwargs: None)
     monkeypatch.setattr(eb.messagebox, "showerror", lambda *args, **kwargs: None)
     monkeypatch.setattr(eb.messagebox, "askyesno", lambda *args, **kwargs: True)
@@ -43,6 +36,7 @@ def app(tmp_path, monkeypatch):
 def test_make_default_store_contains_settings():
     """Default store should include persisted settings keys."""
     store = eb.make_default_store()
+    assert store["admin"] == []
     assert "settings" in store
     assert store["settings"]["default_vacation_hours"] == eb.DEFAULT_VACATION_HOURS
     assert store["settings"]["default_sick_hours"] == eb.DEFAULT_SICK_HOURS
@@ -87,6 +81,7 @@ def test_employee_autosuggest_requires_minimum_chars(app):
     combo = instance.tabs["time_off"].form_widgets["employee_name"]
     var = instance.tabs["time_off"].form_vars["employee_name"]
     root.deiconify()
+    instance.notebook.select(instance.tabs["time_off"].frame)
     root.update()
     combo.focus_force()
     root.update()
@@ -101,6 +96,78 @@ def test_employee_autosuggest_requires_minimum_chars(app):
     root.update_idletasks()
     values = root.tk.splitlist(combo.cget("values"))
     assert any("Janet Employee" == value for value in values)
+
+
+def test_public_workspace_isolated_and_editable(app, monkeypatch, tmp_path):
+    instance, root = app
+    assert instance.notebook.tab(0, "text") == "Dashboard"
+    assert instance.notebook.tab(instance.notebook.tabs()[-1], "text") == "Settings"
+    private_path = tmp_path / "employee_benefits_records_private.json"
+    private = private_path.read_bytes()
+    instance._refresh_dashboard()
+    assert private_path.read_bytes() == private
+    instance._switch_mode()
+    root.update()
+    assert instance.mode == "PUBLIC"
+    assert all(instance.tabs[key].tree.get_children() for key in eb.TAB_KEYS)
+    assert "Janet Employee" not in json.dumps(instance.store)
+    monkeypatch.setattr(eb.filedialog, "askopenfilename", lambda **kwargs: pytest.fail("PUBLIC import"))
+    instance._import_records("admin")
+    instance.store["admin"][0]["notes"] = "Fictional marker"
+    theme = next(name for name in instance.style.theme_names() if name != instance.default_theme)
+    instance.settings_widgets["theme"].set(theme)
+    instance.settings_widgets["date_format"].set("%d.%m.%Y")
+    instance._save_settings()
+    assert instance.style.theme_use() == theme
+    export = tmp_path / "demo.csv"
+    monkeypatch.setattr(eb.filedialog, "asksaveasfilename", lambda **kwargs: str(export))
+    instance._export_records("admin")
+    exported = export.read_text(encoding="utf-8")
+    assert "Fictional marker" in exported and "Janet Employee" not in exported
+    assert private_path.read_bytes() == private
+    public = (tmp_path / "public.json").read_bytes()
+    instance._switch_mode()
+    assert instance.mode == "PRIVATE"
+    assert instance.style.theme_use() == instance.default_theme
+    assert "Fictional marker" not in json.dumps(instance.store)
+    assert (tmp_path / "public.json").read_bytes() == public
+    instance._switch_mode()
+    assert instance.style.theme_use() == theme
+    assert instance.store["admin"][0]["notes"] == "Fictional marker"
+    assert instance.notebook.index("current") == 0
+
+
+def test_failed_or_cancelled_switch_preserves_private_form(app, monkeypatch, tmp_path):
+    instance, _ = app
+    admin = instance.tabs["admin"]
+    instance.notebook.select(admin.frame)
+    admin.form_vars["notes"].set("Draft")
+    monkeypatch.setattr(eb.messagebox, "askyesno", lambda *args, **kwargs: False)
+    instance._switch_mode()
+    assert instance.mode == "PRIVATE"
+    monkeypatch.setattr(eb.messagebox, "askyesno", lambda *args, **kwargs: True)
+    (tmp_path / "public.json").write_text('{"admin": []}', encoding="utf-8")
+    instance._switch_mode()
+    assert instance.data_store_path == eb.PRIVATE_DATA_STORE_PATH
+    assert instance.notebook.select() == str(admin.frame)
+    assert admin.form_vars["notes"].get() == "Draft"
+
+
+def test_failed_save_rolls_back_settings(app, monkeypatch):
+    instance, _ = app
+    def deny_write(*args):
+        raise PermissionError("private path")
+
+    monkeypatch.setattr(eb.os, "replace", deny_write)
+    instance.settings_widgets["default_vacation_hours"].set("100")
+    instance._save_settings()
+    assert instance.store["settings"]["default_vacation_hours"] == 80
+    assert "not saved" in instance.status.get()
+    assert "private path" not in instance.status.get()
+
+
+def test_export_escapes_whitespace_prefixed_formulas():
+    assert eb.sanitize_for_spreadsheet("  =1+1") == "'  =1+1"
 
 
 def test_admin_layout_field_order(app):

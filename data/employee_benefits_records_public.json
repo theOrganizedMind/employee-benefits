@@ -8,20 +8,16 @@
     "default_employer_contribution": 300.0
   },
   "yearly_totals": {
-    "2026": {
-      "payroll": 216430.0,
-      "raises_bonuses": 7604.0,
-      "time_off_days": 5.0
-    }
   },
   "admin": [
     {
       "id": "f86d6f6c034b47a39f5dbadf2cf66111",
       "employee_name": "Ava Thompson",
+      "title": "Operations Coordinator",
       "hire_date": "2022-05-01",
       "termination_date": "",
       "pay_type": "Salary",
-      "pay": 72000.0,
+      "pay": 75600.0,
       "available_vacation_hours": 80.0,
       "available_sick_hours": 40.0,
       "notes": "",
@@ -30,6 +26,7 @@
     {
       "id": "56fb1f613e93477398dc5d46a0d7c442",
       "employee_name": "Noah Carter",
+      "title": "Driver",
       "hire_date": "2021-09-15",
       "termination_date": "",
       "pay_type": "Hourly",
@@ -42,6 +39,7 @@
     {
       "id": "be8263b4620747689a40618f4d5fdd56",
       "employee_name": "Mia Brooks",
+      "title": "Dispatch Assistant",
       "hire_date": "2024-01-10",
       "termination_date": "",
       "pay_type": "Hourly",
@@ -53,6 +51,16 @@
     }
   ],
   "time_off": [
+    {
+      "id": "demo-winter-break",
+      "employee_name": "Ava Thompson",
+      "time_off_type": "Vacation",
+      "start_date": "2026-12-29",
+      "end_date": "2026-12-30",
+      "duration_days": 2,
+      "hours": 16,
+      "notes": "Winter break"
+    },
     {
       "id": "d6f4f9785e06498f8f6cb4f71e92a5cf",
       "employee_name": "Noah Carter",
@@ -74,6 +82,14 @@
   ],
   "performance": [
     {
+      "id": "demo-dispatch-review",
+      "employee_name": "Mia Brooks",
+      "review_date": "2026-09-10",
+      "rating": 5,
+      "summary": "Improved dispatch handoffs",
+      "notes": "Created a training checklist"
+    },
+    {
       "id": "65711bfa94474fdca8cb6f08fd7381d7",
       "employee_name": "Ava Thompson",
       "review_date": "2026-03-15",
@@ -83,6 +99,16 @@
     }
   ],
   "deductions": [
+    {
+      "id": "demo-loan",
+      "employee_name": "Ava Thompson",
+      "deduction_type": "Loan",
+      "monthly_amount": 160.0,
+      "employer_contribution": 0.0,
+      "weekly_deduction": 40.0,
+      "start_date": "2026-05-01",
+      "notes": "Example repayment"
+    },
     {
       "id": "9bcf9a289f074b8f8420c7bce92ef7dc",
       "employee_name": "Noah Carter",

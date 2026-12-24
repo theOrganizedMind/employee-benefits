@@ -2,12 +2,19 @@ import csv
 import importlib
 import json
 import logging
+import math
 import os
+import tempfile
 import tkinter as tk
+from calendar import monthrange
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
+from weakref import WeakSet
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile
 
 from employee import Employee
 
@@ -37,13 +44,15 @@ if not LOGGER.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-PRIVATE_CONFIG_PATH = os.path.join(BASE_DIR, "json_files", "employee_details.json")
-PUBLIC_CONFIG_PATH = os.path.join(BASE_DIR, "employee_details_public.json")
-PRIVATE_DATA_STORE_PATH = os.path.join(BASE_DIR, "json_files", "employee_benefits_records.json")
-PUBLIC_DATA_STORE_PATH = os.path.join(BASE_DIR, "employee_benefits_records_public.json")
-DATA_STORE_PATH = PRIVATE_DATA_STORE_PATH
+PRIVATE_DATA_STORE_PATH = os.path.join(BASE_DIR, "json_files", "employee_benefits_records_private.json")
+PUBLIC_EXAMPLES_PATH = os.path.join(BASE_DIR, "data", "employee_benefits_records_public.json")
+PUBLIC_DATA_STORE_PATH = os.path.join(BASE_DIR, "json_files", "employee_benefits_records_public.json")
 
 DATE_FORMAT = "%Y-%m-%d"
+DISPLAY_FORMATS = (DATE_FORMAT, "%m/%d/%Y", "%d/%m/%Y", "%d.%m.%Y")
+STORE_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError)
+SAVE_ERROR = "Changes were not saved. Check folder permissions and available space."
+EXPORT_ERROR = "Could not export. Check the file format, permissions and XLSX support."
 DEFAULT_REMINDER_LOOKAHEAD_DAYS = 60
 SPREADSHEET_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 MIN_EMPLOYEE_AUTOSUGGEST_CHARS = 5
@@ -53,16 +62,6 @@ DEFAULT_EMPLOYER_CONTRIBUTION = 300.0
 
 TAB_KEYS = ("time_off", "performance", "deductions", "raises_bonuses", "admin")
 ANNUAL_WORK_HOURS = (Employee.REG_HOURS + (Employee.OVERTIME_MULTIPLIER * Employee.OT_HOURS)) * Employee.WEEKS
-
-
-def load_employee_details_seed():
-    """Load base employee details from private path first, then public path."""
-    if os.path.isfile(PRIVATE_CONFIG_PATH):
-        config_path = PRIVATE_CONFIG_PATH
-    elif os.path.isfile(PUBLIC_CONFIG_PATH):
-        config_path = PUBLIC_CONFIG_PATH
-    with open(config_path, encoding="utf-8") as config_file:
-        return json.load(config_file)
 
 
 def parse_date(value, field_name, required=False):
@@ -81,7 +80,10 @@ def parse_date(value, field_name, required=False):
 def as_float(value, field_name):
     """Convert value to float with explicit field-specific error messages."""
     try:
-        return float(str(value).strip())
+        number = float(str(value).strip())
+        if not math.isfinite(number):
+            raise ValueError
+        return number
     except ValueError as error:
         raise ValueError(f"{field_name} must be a number.") from error
 
@@ -94,7 +96,7 @@ def normalize_text(value):
 def sanitize_for_spreadsheet(value):
     """Prevent spreadsheet formula injection by escaping dangerous prefixes."""
     text = str(value)
-    if text.startswith(SPREADSHEET_FORMULA_PREFIXES):
+    if text.startswith(SPREADSHEET_FORMULA_PREFIXES) or text.lstrip().startswith(SPREADSHEET_FORMULA_PREFIXES):
         return f"'{text}"
     return text
 
@@ -165,32 +167,8 @@ def record_year(date_value):
 
 
 def make_default_store():
-    """Create default store using employee seed records as initial Admin rows."""
-    seed = load_employee_details_seed()
+    """Create an empty private workspace with built-in defaults."""
     current_year = str(date.today().year)
-    admin_records = []
-    for index, seed_row in enumerate(seed, start=1):
-        latest_year = max((year for year in seed_row if year.isdigit()), default=None)
-        latest = seed_row.get(latest_year, {}) if latest_year else {}
-        pay = float(latest.get("salary", 0) or 0)
-        admin_records.append(
-            {
-                "id": uuid4().hex,
-                "employee_id": f"{index:03d}",
-                "employee_name": normalize_text(seed_row.get("name", "")),
-                "title": "",
-                "dob": "",
-                "dl_no_state": "",
-                "hire_date": "",
-                "termination_date": "",
-                "pay_type": "Salary",
-                "pay": pay,
-                "available_vacation_hours": DEFAULT_VACATION_HOURS,
-                "available_sick_hours": DEFAULT_SICK_HOURS,
-                "notes": "",
-                "active": True,
-            }
-        )
     return {
         "meta": {"last_annual_reset_year": current_year},
         "settings": {
@@ -199,7 +177,7 @@ def make_default_store():
             "default_employer_contribution": DEFAULT_EMPLOYER_CONTRIBUTION,
         },
         "yearly_totals": {},
-        "admin": admin_records,
+        "admin": [],
         "time_off": [],
         "performance": [],
         "deductions": [],
@@ -224,12 +202,39 @@ class EmployeeBenefitsApp:
     def __init__(self, root):
         """Initialize state, build UI, and populate all tab content."""
         self.root = root
-        self.root.title("Employee Benefits Manager")
-        self.root.geometry("1400x900")
-        self.root.minsize(1120, 720)
-        self._raises_sync_in_progress = False
-        self.data_store_path = self._resolve_data_store_path()
+        root.geometry("1280x800")
+        root.minsize(940, 650)
+        self.style = ttk.Style(root)
+        self.default_theme = "clam" if "clam" in self.style.theme_names() else self.style.theme_use()
+        self.mode = "PRIVATE"
+        self.data_store_path = PRIVATE_DATA_STORE_PATH
         self.store = self._load_store()
+        self.figures = WeakSet()
+        outer = ttk.Frame(root, padding=8)
+        outer.pack(fill="both", expand=True)
+        header = ttk.Frame(outer)
+        header.pack(fill="x", pady=(0, 6))
+        self.switch_button = ttk.Button(header, command=self._switch_mode)
+        self.switch_button.pack(side="right", padx=6)
+        self.banner = tk.Label(header, anchor="w", font="TkHeadingFont", fg="white", padx=12, pady=8)
+        self.banner.pack(side="left", fill="x", expand=True)
+        self.status = tk.StringVar(master=root)
+        ttk.Label(outer, textvariable=self.status, padding=5).pack(side="bottom", fill="x")
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill="both", expand=True)
+        self.notebook.enable_traversal()
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
+        root.protocol("WM_DELETE_WINDOW", self._exit)
+        self._show_workspace()
+
+    def _show_workspace(self):
+        self._close_charts()
+        for page in self.notebook.winfo_children():
+            page.destroy()
+        self.style.theme_use(self.store["settings"]["theme"])
+        self.style.configure("Benefits.TNotebook.Tab", padding=(4, 5))
+        self.notebook.configure(style="Benefits.TNotebook")
+        self._raises_sync_in_progress = False
         self.tabs = {}
         self.settings_widgets = {}
         self.reminder_widgets = {}
@@ -238,50 +243,106 @@ class EmployeeBenefitsApp:
         self.gantt_widgets = {}
         self.gantt_rows = []
         self._apply_annual_reset_if_needed()
+        self.saved_store = deepcopy(self.store)
         self._build_ui()
+        for key in TAB_KEYS:
+            self._clear_form(key, refresh=False)
         self._refresh_all_tabs()
+        self.notebook.select(0)
+        self._build_menu()
+        public = self.mode == "PUBLIC"
+        purpose = "Fictional examples only" if public else "Employee records"
+        self.root.title(f"Employee Benefits Manager - {self.mode}")
+        self.banner.configure(bg="#934000" if public else "#165549",
+                              text=f"{self.mode} | {purpose}   Data & settings: {os.path.basename(self.data_store_path)}")
+        self.switch_button.configure(text="Return to PRIVATE" if public else "Open PUBLIC examples")
+        self.status.set(f"{self.mode} | Ready")
 
-    def _resolve_data_store_path(self):
-        """Resolve private/public records path with explicit fallback support."""
-        if DATA_STORE_PATH != PRIVATE_DATA_STORE_PATH:
-            return DATA_STORE_PATH
-        if os.path.exists(PRIVATE_DATA_STORE_PATH):
-            return PRIVATE_DATA_STORE_PATH
-        if os.path.exists(PUBLIC_DATA_STORE_PATH):
-            return PUBLIC_DATA_STORE_PATH
-        return PRIVATE_DATA_STORE_PATH
+    def _switch_mode(self):
+        public = self.mode == "PRIVATE"
+        prompt = ("PUBLIC edits are shareable. Enter only fictional information." if public
+                  else "Stop screen sharing before showing PRIVATE records.")
+        if not messagebox.askyesno("Switch workspace", prompt + "\nDiscard unsaved form and settings changes?",
+                                   default=messagebox.NO, parent=self.root):
+            return
+        path = PUBLIC_DATA_STORE_PATH if public else PRIVATE_DATA_STORE_PATH
+        try:
+            candidate = self._read_workspace(path, public)
+        except STORE_ERRORS:
+            messagebox.showerror("Switch cancelled", "Check the destination JSON, permissions and installed theme.",
+                                 parent=self.root)
+            return
+        self.mode = "PUBLIC" if public else "PRIVATE"
+        self.data_store_path = path
+        self.store = candidate
+        try:
+            self._show_workspace()
+        except (*STORE_ERRORS, tk.TclError):
+            self.root.withdraw()
+            messagebox.showerror("Workspace unavailable", "Cannot display this workspace. Check its data and theme.")
+            self._exit()
 
     def _load_store(self):
-        """Load persisted records and normalize structure for current schema."""
-        if not os.path.exists(self.data_store_path):
-            store = make_default_store()
-            self._save_store(store)
-            return store
+        return self._read_workspace(self.data_store_path, self.mode == "PUBLIC")
 
-        with open(self.data_store_path, encoding="utf-8") as file:
-            loaded = json.load(file)
-
-        store = make_default_store()
-        store["meta"] = loaded.get("meta", store["meta"])
-        if not isinstance(store["meta"], dict):
-            store["meta"] = {"last_annual_reset_year": str(date.today().year)}
-        store["settings"] = loaded.get("settings", store["settings"])
-        if not isinstance(store["settings"], dict):
-            store["settings"] = {
-                "default_vacation_hours": DEFAULT_VACATION_HOURS,
-                "default_sick_hours": DEFAULT_SICK_HOURS,
-                "default_employer_contribution": DEFAULT_EMPLOYER_CONTRIBUTION,
-            }
-        store["yearly_totals"] = loaded.get("yearly_totals", {})
-        if not isinstance(store["yearly_totals"], dict):
-            store["yearly_totals"] = {}
-
+    def _read_workspace(self, path, public):
+        if public:
+            for source in (path, PUBLIC_EXAMPLES_PATH):
+                if os.path.islink(source):
+                    raise ValueError("Use regular files for PUBLIC records.")
+                if os.path.isfile(source) and os.stat(source).st_nlink > 1:
+                    raise ValueError("Use independent PUBLIC records.")
+        try:
+            with open(path, encoding="utf-8") as file:
+                store = json.load(file)
+        except FileNotFoundError:
+            if public:
+                with open(PUBLIC_EXAMPLES_PATH, encoding="utf-8") as file:
+                    store = json.load(file)
+            else:
+                store = make_default_store()
+        if not isinstance(store, dict) or "admin" not in store:
+            raise ValueError("Invalid records document.")
+        for key in ("meta", "settings", "yearly_totals"):
+            if not isinstance(store.setdefault(key, {}), dict):
+                raise ValueError("Invalid records section.")
+        settings = store["settings"]
+        if settings.setdefault("theme", self.default_theme) not in self.style.theme_names():
+            raise ValueError("Theme not installed.")
+        if settings.setdefault("date_format", DATE_FORMAT) not in DISPLAY_FORMATS:
+            raise ValueError("Invalid display format.")
+        dates = {"admin": ("hire_date", "termination_date"), "time_off": ("start_date", "end_date"),
+                 "performance": ("review_date",), "deductions": ("start_date",), "raises_bonuses": ("effective_date",)}
         for key in TAB_KEYS:
-            loaded_rows = loaded.get(key, [])
-            if isinstance(loaded_rows, list):
-                store[key] = loaded_rows
-
+            rows = store[key] if public else store.setdefault(key, [])
+            if not isinstance(rows, list):
+                raise ValueError("Invalid record list.")
+            ids = set()
+            for row in rows:
+                if not isinstance(row, dict) or not isinstance(row["id"], str) or not row["id"] or row["id"] in ids:
+                    raise ValueError("Invalid or duplicate record ID.")
+                ids.add(row["id"])
+                if not isinstance(row["employee_name"], str) or not row["employee_name"].strip():
+                    raise ValueError("Invalid employee name.")
+                parsed_dates = [
+                    parse_date(row.get(field, ""), field, required=key != "admin") for field in dates[key]
+                ]
+                if key == "performance" and str(row["rating"]) not in ("1", "2", "3", "4", "5"):
+                    raise ValueError("Invalid rating.")
+                if key == "time_off":
+                    calculate_duration_days(*parsed_dates)
+        for key in ("default_vacation_hours", "default_sick_hours", "default_employer_contribution"):
+            if key in settings and as_float(settings[key], key) < 0:
+                raise ValueError("Invalid setting.")
         self._migrate_store(store)
+        for key in TAB_KEYS:
+            for row in store[key]:
+                if key != "admin":
+                    self._display_row(key, row)
+                else:
+                    for field in ("pay", "available_vacation_hours", "available_sick_hours"):
+                        row[field] = as_float(row[field], field)
+        json.dumps(store, allow_nan=False)
         return store
 
     def _migrate_store(self, store):
@@ -496,8 +557,10 @@ class EmployeeBenefitsApp:
         candidate = normalize_text(employee_id)
         if not candidate:
             raise ValueError("Employee ID is required.")
-        if not candidate.isdigit():
+        if not candidate.isdecimal():
             raise ValueError("Employee ID must contain only digits.")
+        if len(candidate) > 64:
+            raise ValueError("Employee ID must not exceed 64 digits.")
         candidate = f"{int(candidate):03d}"
         for row in self.store["admin"]:
             if ignore_id and row.get("id") == ignore_id:
@@ -505,7 +568,7 @@ class EmployeeBenefitsApp:
             existing = normalize_text(row.get("employee_id", ""))
             existing = f"{int(existing):03d}" if existing.isdigit() else existing
             if existing == candidate:
-                raise ValueError(f"Employee ID {candidate} already exists.")
+                raise ValueError("Employee ID already exists.")
         return candidate
 
     def _status_from_active(self, active):
@@ -517,11 +580,28 @@ class EmployeeBenefitsApp:
         return normalize_text(status_text).casefold() != "inactive"
 
     def _save_store(self, store=None):
-        """Persist the active store JSON to disk."""
-        active_store = store or self.store
-        os.makedirs(os.path.dirname(self.data_store_path), exist_ok=True)
-        with open(self.data_store_path, "w", encoding="utf-8") as file:
-            json.dump(active_store, file, indent=2)
+        """Replace the active document only after the entire write succeeds."""
+        active_store = self.store if store is None else store
+        folder = os.path.dirname(self.data_store_path)
+        pending = None
+        try:
+            active_store["yearly_totals"] = self._calculate_yearly_totals()
+            os.makedirs(folder, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", dir=folder, encoding="utf-8", delete=False) as file:
+                pending = file.name
+                json.dump(active_store, file, indent=2, allow_nan=False)
+            os.replace(pending, self.data_store_path)
+        except (OSError, ValueError, TypeError, OverflowError) as error:
+            self.store = deepcopy(self.saved_store)
+            self.status.set(f"{self.mode} | {SAVE_ERROR}")
+            if pending:
+                try:
+                    os.unlink(pending)
+                except OSError:
+                    LOGGER.warning("Could not remove incomplete workspace file.")
+            raise OSError(SAVE_ERROR) from error
+        self.saved_store = deepcopy(active_store)
+        self.status.set(f"{self.mode} | Last saved: {datetime.now():%Y-%m-%d %H:%M:%S}")
 
     def _apply_annual_reset_if_needed(self):
         """Reset annual sick/vacation balances once per new calendar year."""
@@ -535,14 +615,69 @@ class EmployeeBenefitsApp:
             row["available_vacation_hours"] = default_vacation_hours
             row["available_sick_hours"] = default_sick_hours
         self.store["meta"]["last_annual_reset_year"] = current_year
-        self._save_store()
+
+    def _close_charts(self):
+        if plt is not None:
+            for figure in self.figures:
+                plt.close(figure)
+        self.figures.clear()
+
+    def _exit(self):
+        self._close_charts()
+        self.root.destroy()
+
+    def _build_menu(self):
+        if hasattr(self, "menu"):
+            self.menu.destroy()
+        self.menu = tk.Menu(self.root)
+        file_menu = tk.Menu(self.menu, tearoff=False)
+        self.menu.add_cascade(label="File", menu=file_menu)
+        imports = tk.Menu(file_menu, tearoff=False)
+        exports = tk.Menu(file_menu, tearoff=False)
+        file_menu.add_cascade(label="Import Excel or CSV", menu=imports, state=self.import_state)
+        file_menu.add_cascade(label=f"Export {self.mode} table", menu=exports)
+        for key, tab in self.tabs.items():
+            title = self.notebook.tab(tab.frame, "text")
+            imports.add_command(label=title, command=lambda k=key: self._import_records(k))
+            exports.add_command(label=title, command=lambda k=key: self._export_records(k))
+        exports.add_command(label="Reminders", command=self._export_reminders)
+        exports.add_command(label="Driver List", command=self._export_driver_list)
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", command=self._exit)
+        help_menu = tk.Menu(self.menu, tearoff=False)
+        self.menu.add_cascade(label="Help", menu=help_menu)
+        help_menu.add_command(label="Getting started", command=lambda: messagebox.showinfo(
+            "Getting started", "Start in Admin or open PUBLIC examples. Use Ctrl+Tab to change tabs.\n"
+            "Exports include unmasked records. Use only fictional information in PUBLIC.", parent=self.root))
+        self.root.configure(menu=self.menu)
 
     def _build_ui(self):
         """Create notebook tabs and all tab layouts."""
-        notebook = ttk.Notebook(self.root)
-        notebook.pack(fill="both", expand=True, padx=10, pady=10)
-        self.notebook = notebook
-
+        notebook = self.notebook
+        self.import_state = "disabled" if self.mode == "PUBLIC" else "normal"
+        dashboard = ttk.Frame(notebook, padding=8)
+        notebook.add(dashboard, text="Dashboard")
+        actions = ttk.Frame(dashboard)
+        actions.pack(fill="x")
+        ttk.Label(actions, text=f"Benefits overview  |  {date.today().year}", font="TkHeadingFont").pack(side="left")
+        ttk.Button(actions, text="Refresh", command=self._refresh_dashboard).pack(side="right")
+        cards = ttk.Frame(dashboard)
+        cards.pack(fill="x", pady=10)
+        self.metrics = {}
+        for i, (key, title) in enumerate((("active", "Active employees"), ("payroll", "Annual payroll"),
+                                          ("time_off_days", "Scheduled days"), ("raises_bonuses", "Raises & bonuses"),
+                                          ("deductions_monthly", "Monthly deductions"), ("deductions_weekly", "Weekly deductions"))):
+            cards.columnconfigure(i % 3, weight=1, uniform="metric")
+            card = ttk.LabelFrame(cards, text=title, padding=10)
+            card.grid(row=i // 3, column=i % 3, sticky="ew", padx=4, pady=4)
+            self.metrics[key] = ttk.Label(card, font="TkHeadingFont")
+            self.metrics[key].pack(anchor="w")
+        self.dashboard_note = ttk.Label(dashboard)
+        self.dashboard_note.pack(anchor="w", pady=6)
+        if plt is None:
+            ttk.Label(dashboard, text="Install matplotlib to open detailed charts. Summary tables remain available.").pack(
+                anchor="w", pady=4)
+        self.dashboard_tree = self._table(dashboard, ["Category", "Employee Name", "Start Date", "End Date", "Type"])
         self._build_time_off_tab(notebook)
         self._build_performance_tab(notebook)
         self._build_deductions_tab(notebook)
@@ -552,7 +687,26 @@ class EmployeeBenefitsApp:
         self._build_charts_tab(notebook)
         self._build_gantt_tab(notebook)
         self._build_settings_tab(notebook)
-        notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
+
+    def _refresh_dashboard(self):
+        self._refresh_reminders()
+        self._refresh_chart_summary()
+
+    def _table(self, parent, columns):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True)
+        tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        for col in columns:
+            width = 210 if col in ("Notes", "Summary", "Metric", "Employee Name") or len(col) > 17 else 115
+            tree.heading(col, text=col)
+            tree.column(col, width=width, minwidth=width, anchor="w")
+        horizontal = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+        vertical = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(xscrollcommand=horizontal.set, yscrollcommand=vertical.set)
+        horizontal.pack(side="bottom", fill="x")
+        vertical.pack(side="right", fill="y")
+        tree.pack(fill="both", expand=True)
+        return tree
 
     def _get_setting_value(self, key, store=None):
         """Return a non-negative float setting value for the provided key."""
@@ -571,11 +725,9 @@ class EmployeeBenefitsApp:
 
     def _add_tab(self, notebook, title, key, fields, columns, buttons, fields_per_row=2):
         """Create one tab with form fields, buttons, and a treeview."""
-        tab_frame = ttk.Frame(notebook)
+        tab_frame = ttk.Frame(notebook, padding=8)
         notebook.add(tab_frame, text=title)
-
-        container = ttk.Frame(tab_frame, padding=10)
-        container.pack(fill="both", expand=True)
+        container = tab_frame
 
         form_frame = ttk.Frame(container)
         form_frame.pack(fill="x", pady=(0, 8))
@@ -607,18 +759,11 @@ class EmployeeBenefitsApp:
         button_row = ttk.Frame(container)
         button_row.pack(fill="x", pady=(0, 8))
         for button_text, callback in buttons:
-            ttk.Button(button_row, text=button_text, command=callback).pack(side="left", padx=4)
+            state = self.import_state if button_text == "Import" else "normal"
+            ttk.Button(button_row, text=button_text, command=callback, state=state, width=-7).pack(
+                side="left", padx=3, pady=4)
 
-        tree_frame = ttk.Frame(container)
-        tree_frame.pack(fill="both", expand=True)
-        tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=18)
-        for col in columns:
-            tree.heading(col, text=col)
-            tree.column(col, width=160, anchor="w")
-        tree.pack(side="left", fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
+        tree = self._table(container, columns)
 
         tab_widgets = TabWidgets(
             frame=tab_frame,
@@ -976,53 +1121,40 @@ class EmployeeBenefitsApp:
 
     def _build_settings_tab(self, notebook):
         """Build the Settings tab for editing default preset values."""
-        tab_frame = ttk.Frame(notebook)
-        notebook.add(tab_frame, text="Settings")
-        container = ttk.Frame(tab_frame, padding=10)
-        container.pack(fill="both", expand=True)
-
-        form_frame = ttk.Frame(container)
-        form_frame.pack(fill="x", pady=(0, 8))
-
-        vacation_var = tk.StringVar()
-        sick_var = tk.StringVar()
-        employer_var = tk.StringVar()
-
-        ttk.Label(form_frame, text="Default Vacation Hours").grid(row=0, column=0, sticky="e", padx=(2, 5), pady=4)
-        ttk.Entry(form_frame, textvariable=vacation_var, width=28).grid(row=0, column=1, sticky="w", padx=(0, 14), pady=4)
-        ttk.Label(form_frame, text="Default Sick Hours").grid(row=1, column=0, sticky="e", padx=(2, 5), pady=4)
-        ttk.Entry(form_frame, textvariable=sick_var, width=28).grid(row=1, column=1, sticky="w", padx=(0, 14), pady=4)
-        ttk.Label(form_frame, text="Default Employer Contribution").grid(row=2, column=0, sticky="e", padx=(2, 5), pady=4)
-        ttk.Entry(form_frame, textvariable=employer_var, width=28).grid(row=2, column=1, sticky="w", padx=(0, 14), pady=4)
-
-        form_frame.columnconfigure(1, weight=1)
-
+        container = ttk.Frame(notebook, padding=8)
+        notebook.add(container, text="Settings")
+        for i, (key, label, choices) in enumerate((
+            ("default_vacation_hours", "Default Vacation Hours", None),
+            ("default_sick_hours", "Default Sick Hours", None),
+            ("default_employer_contribution", "Default Employer Contribution", None),
+            ("theme", "Theme", self.style.theme_names()),
+            ("date_format", "Table Date Format", DISPLAY_FORMATS),
+        )):
+            var = tk.StringVar(master=container)
+            self.settings_widgets[key] = var
+            ttk.Label(container, text=label).grid(row=i, column=0, sticky="w", pady=8)
+            if choices:
+                widget = ttk.Combobox(container, textvariable=var, values=choices, state="readonly", width=52)
+            else:
+                widget = ttk.Entry(container, textvariable=var, width=52)
+            widget.grid(row=i, column=1, sticky="w", padx=8, pady=8)
         button_row = ttk.Frame(container)
-        button_row.pack(fill="x", pady=(0, 8))
-        ttk.Button(button_row, text="Save", command=self._save_settings).pack(side="left", padx=4)
+        button_row.grid(row=5, columnspan=3, sticky="w", pady=8)
+        ttk.Button(button_row, text="Save settings", command=self._save_settings).pack(side="left", padx=4)
         ttk.Button(button_row, text="Reset to Defaults", command=self._reset_settings_to_defaults).pack(side="left", padx=4)
 
-        info_label = ttk.Label(
-            container,
-            text=(
-                "These presets apply to new Admin/Deductions defaults and annual January 1 balance resets."
-            ),
-            wraplength=900,
-            justify="left",
-        )
-        info_label.pack(anchor="w", pady=(4, 0))
-
-        self.settings_widgets = {
-            "default_vacation_hours": vacation_var,
-            "default_sick_hours": sick_var,
-            "default_employer_contribution": employer_var,
-        }
+        note = ("PUBLIC: Enter fictional information only." if self.mode == "PUBLIC"
+                else "PRIVATE: Presets apply to new records and annual balance resets.")
+        ttk.Label(container, text=note + "\nForm input and files use YYYY-MM-DD.").grid(
+            row=6, columnspan=3, sticky="w", pady=8)
         self._load_settings_into_form()
 
     def _load_settings_into_form(self):
         """Populate Settings tab fields from persisted preset values."""
         if not self.settings_widgets:
             return
+        for key in ("theme", "date_format"):
+            self.settings_widgets[key].set(self.store["settings"][key])
         self.settings_widgets["default_vacation_hours"].set(
             f"{self._get_setting_value('default_vacation_hours'):.2f}"
         )
@@ -1036,6 +1168,12 @@ class EmployeeBenefitsApp:
     def _save_settings(self):
         """Validate and persist updated preset values from the Settings tab."""
         try:
+            theme = self.settings_widgets["theme"].get()
+            date_format = self.settings_widgets["date_format"].get()
+            if theme not in self.style.theme_names():
+                raise ValueError("Choose an installed theme.")
+            if date_format not in DISPLAY_FORMATS:
+                raise ValueError("Choose a listed date format.")
             default_vacation_hours = as_float(
                 self.settings_widgets["default_vacation_hours"].get(),
                 "Default Vacation Hours",
@@ -1058,31 +1196,34 @@ class EmployeeBenefitsApp:
             messagebox.showerror("Settings", str(error), parent=self.root)
             return
 
+        self.store["settings"].update(theme=theme, date_format=date_format)
         self.store["settings"]["default_vacation_hours"] = round(default_vacation_hours, 2)
         self.store["settings"]["default_sick_hours"] = round(default_sick_hours, 2)
         self.store["settings"]["default_employer_contribution"] = round(default_employer_contribution, 2)
         try:
             self._save_store()
+            self.style.theme_use(theme)
+            self.style.configure("Benefits.TNotebook.Tab", padding=(4, 5))
             self._load_settings_into_form()
             self._clear_form("deductions", refresh=False)
             self._clear_form("admin", refresh=False)
-            self._refresh_tab("admin")
+            self._refresh_all_tabs()
             messagebox.showinfo("Settings", "Preset values updated.", parent=self.root)
-        except OSError as error:
-            messagebox.showerror("Settings", str(error), parent=self.root)
+        except OSError:
+            messagebox.showerror("Settings", SAVE_ERROR, parent=self.root)
 
     def _reset_settings_to_defaults(self):
         """Reset preset values in the form back to built-in defaults."""
+        self.settings_widgets["theme"].set(self.default_theme)
+        self.settings_widgets["date_format"].set(DATE_FORMAT)
         self.settings_widgets["default_vacation_hours"].set(f"{DEFAULT_VACATION_HOURS:.2f}")
         self.settings_widgets["default_sick_hours"].set(f"{DEFAULT_SICK_HOURS:.2f}")
         self.settings_widgets["default_employer_contribution"].set(f"{DEFAULT_EMPLOYER_CONTRIBUTION:.2f}")
 
     def _build_reminders_tab(self, notebook):
         """Build the Reminders tab and reminder results table."""
-        tab_frame = ttk.Frame(notebook)
-        notebook.add(tab_frame, text="Reminders")
-        container = ttk.Frame(tab_frame, padding=10)
-        container.pack(fill="both", expand=True)
+        container = ttk.Frame(notebook, padding=8)
+        notebook.add(container, text="Reminders")
 
         form_frame = ttk.Frame(container)
         form_frame.pack(fill="x", pady=(0, 8))
@@ -1092,30 +1233,20 @@ class EmployeeBenefitsApp:
 
         button_row = ttk.Frame(container)
         button_row.pack(fill="x", pady=(0, 8))
-        ttk.Button(button_row, text="Import", command=lambda: self._import_records("time_off")).pack(side="left", padx=4)
+        ttk.Button(button_row, text="Import", state=self.import_state,
+                   command=lambda: self._import_records("time_off")).pack(side="left", padx=4)
         ttk.Button(button_row, text="Export", command=self._export_reminders).pack(side="left", padx=4)
         ttk.Button(button_row, text="Refresh", command=self._refresh_reminders).pack(side="left", padx=4)
 
-        tree_frame = ttk.Frame(container)
-        tree_frame.pack(fill="both", expand=True)
         columns = ["Category", "Employee Name", "Start Date", "End Date", "Duration", "Type", "Notes"]
-        tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=20)
-        for col in columns:
-            tree.heading(col, text=col)
-            tree.column(col, width=170, anchor="w")
-        tree.pack(side="left", fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
+        tree = self._table(container, columns)
 
         self.reminder_widgets = {"tree": tree, "days_var": days_var}
 
     def _build_charts_tab(self, notebook):
         """Build the Charts tab, launch controls, and yearly summary table."""
-        tab_frame = ttk.Frame(notebook)
-        notebook.add(tab_frame, text="Charts")
-        container = ttk.Frame(tab_frame, padding=10)
-        container.pack(fill="both", expand=True)
+        container = ttk.Frame(notebook, padding=8)
+        notebook.add(container, text="Charts")
 
         form_frame = ttk.Frame(container)
         form_frame.pack(fill="x", pady=(0, 8))
@@ -1134,26 +1265,16 @@ class EmployeeBenefitsApp:
         ttk.Button(button_row, text="Launch Chart", command=self._launch_chart).pack(side="left", padx=4)
         ttk.Button(button_row, text="Refresh", command=self._refresh_chart_summary).pack(side="left", padx=4)
 
-        tree_frame = ttk.Frame(container)
-        tree_frame.pack(fill="both", expand=True)
         columns = ["Year", "Category", "Metric", "Value"]
-        tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=20)
-        for col in columns:
-            tree.heading(col, text=col)
-            tree.column(col, width=220, anchor="w")
-        tree.pack(side="left", fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
+        tree = self._table(container, columns)
 
         self.chart_widgets = {"tree": tree, "chart_var": chart_var}
 
     def _build_gantt_tab(self, notebook):
         """Build the Gantt Chart tab with timeline view and time-off detail tree."""
-        tab_frame = ttk.Frame(notebook)
+        tab_frame = ttk.Frame(notebook, padding=8)
         notebook.add(tab_frame, text="Gantt Chart")
-        container = ttk.Frame(tab_frame, padding=10)
-        container.pack(fill="both", expand=True)
+        container = tab_frame
 
         control_frame = ttk.LabelFrame(container, text="Timeline Controls")
         control_frame.pack(fill="x", pady=(0, 8))
@@ -1212,7 +1333,11 @@ class EmployeeBenefitsApp:
         detail_tree.column("hours", width=80, anchor="center")
         detail_tree.column("notes", width=300, anchor="w")
         detail_scroll = ttk.Scrollbar(detail_frame, orient="vertical", command=detail_tree.yview)
-        detail_tree.configure(yscrollcommand=detail_scroll.set)
+        for column in columns:
+            detail_tree.column(column, minwidth=detail_tree.column(column, "width"))
+        detail_x = ttk.Scrollbar(detail_frame, orient="horizontal", command=detail_tree.xview)
+        detail_tree.configure(yscrollcommand=detail_scroll.set, xscrollcommand=detail_x.set)
+        detail_x.grid(row=1, column=0, sticky="ew")
         detail_tree.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
         detail_scroll.grid(row=0, column=1, sticky="ns", pady=6)
         detail_frame.rowconfigure(0, weight=1)
@@ -1299,8 +1424,8 @@ class EmployeeBenefitsApp:
                     row["year"],
                     row["employee_name"],
                     row["time_off_type"],
-                    row["start_date"],
-                    row["end_date"],
+                    self._display_date(row["start_date"]),
+                    self._display_date(row["end_date"]),
                     row["duration"],
                     f"{row['hours']:.2f}",
                     row["notes"],
@@ -1469,7 +1594,15 @@ class EmployeeBenefitsApp:
             )
 
         for row in rows:
-            tree.insert("", "end", iid=row["id"], values=self._display_row(tab_key, row))
+            values = self._display_row(tab_key, row)
+            tree.insert("", "end", iid=row["id"], values=[
+                self._display_date(value) if column.endswith(" Date") or column == "DOB" else value
+                for column, value in zip(tab.columns, values)
+            ])
+
+    def _display_date(self, value):
+        parsed = parse_date(value, "Date")
+        return parsed.strftime(self.store["settings"]["date_format"]) if parsed else ""
 
     def _display_row(self, tab_key, record):
         """Return treeview display tuple for one record by tab type."""
@@ -1586,8 +1719,9 @@ class EmployeeBenefitsApp:
             self._save_store()
             self._clear_form(tab_key, refresh=False)
             self._refresh_all_tabs()
-        except (ValueError, OSError) as error:
-            LOGGER.warning("Add failed for %s: %s", tab_key, error)
+        except OSError:
+            messagebox.showerror("Add failed", SAVE_ERROR, parent=self.root)
+        except ValueError as error:
             messagebox.showerror("Add failed", str(error), parent=self.root)
 
     def _update_record(self, tab_key):
@@ -1615,8 +1749,9 @@ class EmployeeBenefitsApp:
             self._save_store()
             self._clear_form(tab_key, refresh=False)
             self._refresh_all_tabs()
-        except (ValueError, OSError) as error:
-            LOGGER.warning("Update failed for %s: %s", tab_key, error)
+        except OSError:
+            messagebox.showerror("Update failed", SAVE_ERROR, parent=self.root)
+        except ValueError as error:
             messagebox.showerror("Update failed", str(error), parent=self.root)
 
     def _delete_record(self, tab_key):
@@ -1637,9 +1772,8 @@ class EmployeeBenefitsApp:
             self._save_store()
             self._clear_form(tab_key, refresh=False)
             self._refresh_all_tabs()
-        except OSError as error:
-            LOGGER.warning("Delete save failed for %s: %s", tab_key, error)
-            messagebox.showerror("Delete failed", str(error), parent=self.root)
+        except OSError:
+            messagebox.showerror("Delete failed", SAVE_ERROR, parent=self.root)
 
     def _search_records(self, tab_key):
         """Filter tab records using non-empty form values as criteria."""
@@ -1713,9 +1847,8 @@ class EmployeeBenefitsApp:
         try:
             self._save_store()
             self._refresh_all_tabs()
-        except OSError as error:
-            LOGGER.warning("Failed setting active status: %s", error)
-            messagebox.showerror("Admin", str(error), parent=self.root)
+        except OSError:
+            messagebox.showerror("Admin", SAVE_ERROR, parent=self.root)
 
     def _build_record_from_form(self, tab_key, ignore_id=None):
         """Validate and transform form input into one normalized record."""
@@ -2004,6 +2137,9 @@ class EmployeeBenefitsApp:
 
     def _import_records(self, tab_key):
         """Import tab records from CSV/XLSX with per-row validation."""
+        if self.mode != "PRIVATE":
+            messagebox.showerror("Import blocked", "Imports are available only in PRIVATE.", parent=self.root)
+            return
         path = filedialog.askopenfilename(
             parent=self.root,
             title="Import file",
@@ -2019,17 +2155,20 @@ class EmployeeBenefitsApp:
                 try:
                     self._apply_import_row(tab_key, row)
                     imported += 1
-                except ValueError as row_error:
-                    LOGGER.warning("Rejected import row for %s: %s", tab_key, row_error)
+                except ValueError:
                     rejected += 1
+            if not messagebox.askyesno("Confirm import", f"Import {imported} row(s)? Rejected {rejected} row(s).",
+                                       parent=self.root, default=messagebox.NO):
+                self.store = deepcopy(self.saved_store)
+                return
             if tab_key == "raises_bonuses":
                 self._apply_pending_raises_to_admin()
             self._save_store()
             self._refresh_all_tabs()
             messagebox.showinfo("Import complete", f"Imported {imported} row(s). Rejected {rejected} row(s).", parent=self.root)
-        except (OSError, ValueError, csv.Error) as error:
-            LOGGER.warning("Import failed for %s: %s", tab_key, error)
-            messagebox.showerror("Import failed", str(error), parent=self.root)
+        except (*STORE_ERRORS, csv.Error, BadZipFile, IndexError, ParseError, SyntaxError):
+            self.store = deepcopy(self.saved_store)
+            messagebox.showerror("Import failed", "Check the file, columns, permissions and XLSX support.", parent=self.root)
 
     def _read_rows(self, path):
         """Read CSV/XLSX data and return a list of dictionaries."""
@@ -2040,9 +2179,12 @@ class EmployeeBenefitsApp:
         if extension == ".xlsx":
             if openpyxl is None:
                 raise ValueError("openpyxl is required for XLSX import. Install openpyxl first.")
-            workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
-            sheet = workbook.active
-            rows = list(sheet.iter_rows(values_only=True))
+            workbook = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
+            try:
+                sheet = workbook.active
+                rows = list(sheet.iter_rows(values_only=True))
+            finally:
+                workbook.close()
             if not rows:
                 return []
             headers = [str(value).strip() if value is not None else "" for value in rows[0]]
@@ -2054,6 +2196,8 @@ class EmployeeBenefitsApp:
 
     def _apply_import_row(self, tab_key, row):
         """Route one imported row to the tab-specific import builder."""
+        if self.mode != "PRIVATE":
+            raise ValueError("Imports are available only in PRIVATE.")
         if tab_key == "time_off":
             self.store["time_off"].append(self._build_import_time_off(row))
             return
@@ -2206,9 +2350,8 @@ class EmployeeBenefitsApp:
             headers, rows = self._rows_for_export(tab_key)
             self._write_rows(path, headers, rows)
             messagebox.showinfo("Export complete", f"Exported {len(rows)} row(s).", parent=self.root)
-        except (OSError, ValueError) as error:
-            LOGGER.warning("Export failed for %s: %s", tab_key, error)
-            messagebox.showerror("Export failed", str(error), parent=self.root)
+        except (OSError, ValueError):
+            messagebox.showerror("Export failed", EXPORT_ERROR, parent=self.root)
 
     def _export_driver_list(self):
         """Export active employees with Driver title to CSV/XLSX."""
@@ -2240,9 +2383,8 @@ class EmployeeBenefitsApp:
         try:
             self._write_rows(path, headers, rows)
             messagebox.showinfo("Export complete", f"Exported {len(rows)} driver row(s).", parent=self.root)
-        except (OSError, ValueError) as error:
-            LOGGER.warning("Driver list export failed: %s", error)
-            messagebox.showerror("Export failed", str(error), parent=self.root)
+        except (OSError, ValueError):
+            messagebox.showerror("Export failed", EXPORT_ERROR, parent=self.root)
 
     def _export_template(self, tab_key):
         """Export an empty CSV/XLSX template with tab import headers."""
@@ -2258,9 +2400,8 @@ class EmployeeBenefitsApp:
             headers = self._template_headers(tab_key)
             self._write_rows(path, headers, [])
             messagebox.showinfo("Template complete", "Template exported.", parent=self.root)
-        except (OSError, ValueError) as error:
-            LOGGER.warning("Template export failed for %s: %s", tab_key, error)
-            messagebox.showerror("Template export failed", str(error), parent=self.root)
+        except (OSError, ValueError):
+            messagebox.showerror("Template export failed", EXPORT_ERROR, parent=self.root)
 
     def _template_headers(self, tab_key):
         """Return template headers for one tab."""
@@ -2466,14 +2607,12 @@ class EmployeeBenefitsApp:
         if not self.reminder_widgets:
             return
         tree = self.reminder_widgets["tree"]
-        tree.delete(*tree.get_children())
-
         try:
             lookahead_days = int(self.reminder_widgets["days_var"].get())
-            if lookahead_days <= 0:
+            if not 1 <= lookahead_days <= 36500:
                 raise ValueError
         except ValueError:
-            messagebox.showerror("Reminders", "Lookahead days must be a positive integer.", parent=self.root)
+            messagebox.showerror("Reminders", "Enter 1 to 36500 lookahead days.", parent=self.root)
             return
 
         today = date.today()
@@ -2500,9 +2639,10 @@ class EmployeeBenefitsApp:
             hire_date = parse_date(row.get("hire_date", ""), "Hire Date")
             if not hire_date:
                 continue
-            anniversary = date(today.year, hire_date.month, hire_date.day)
+            month = hire_date.month
+            anniversary = date(today.year, month, min(hire_date.day, monthrange(today.year, month)[1]))
             if anniversary < today:
-                anniversary = date(today.year + 1, hire_date.month, hire_date.day)
+                anniversary = date(today.year + 1, month, min(hire_date.day, monthrange(today.year + 1, month)[1]))
             if anniversary <= limit:
                 rows.append(
                     (
@@ -2517,8 +2657,14 @@ class EmployeeBenefitsApp:
                 )
 
         rows.sort(key=lambda item: item[2])
+        tree.delete(*tree.get_children())
+        self.reminder_rows = rows
+        self.dashboard_tree.delete(*self.dashboard_tree.get_children())
+        self.dashboard_note.configure(text=f"Upcoming reminders  |  Next {lookahead_days} days  |  {len(rows)} events")
         for values in rows:
-            tree.insert("", "end", values=values)
+            dates = (self._display_date(values[2]), self._display_date(values[3]))
+            tree.insert("", "end", values=values[:2] + dates + values[4:])
+            self.dashboard_tree.insert("", "end", values=values[:2] + dates + (values[5],))
 
     def _export_reminders(self):
         """Export reminder rows currently shown in the reminder table."""
@@ -2532,8 +2678,7 @@ class EmployeeBenefitsApp:
             return
         headers = ["Category", "Employee Name", "Start Date", "End Date", "Duration", "Type", "Notes"]
         rows = []
-        for iid in self.reminder_widgets["tree"].get_children():
-            values = self.reminder_widgets["tree"].item(iid, "values")
+        for values in self.reminder_rows:
             rows.append(
                 {
                     "Category": values[0],
@@ -2548,9 +2693,8 @@ class EmployeeBenefitsApp:
         try:
             self._write_rows(path, headers, rows)
             messagebox.showinfo("Export complete", f"Exported {len(rows)} reminder row(s).", parent=self.root)
-        except (OSError, ValueError) as error:
-            LOGGER.warning("Reminder export failed: %s", error)
-            messagebox.showerror("Export failed", str(error), parent=self.root)
+        except (OSError, ValueError):
+            messagebox.showerror("Export failed", EXPORT_ERROR, parent=self.root)
 
     def _calculate_yearly_totals(self):
         """Compute payroll, raises/bonuses, time-off, and deductions totals by year."""
@@ -2602,12 +2746,16 @@ class EmployeeBenefitsApp:
         return totals
 
     def _refresh_chart_summary(self):
-        """Refresh yearly chart-summary tree and persist computed yearly totals."""
+        """Refresh the dashboard and summary without modifying records."""
         if not self.chart_widgets:
             return
         yearly_totals = self._calculate_yearly_totals()
-        self.store["yearly_totals"] = yearly_totals
-        self._save_store()
+        current = yearly_totals[str(date.today().year)]
+        active = sum(1 for row in self.store["admin"] if row.get("active", True))
+        self.metrics["active"].configure(text=str(active) if self.store["admin"] else "No data yet")
+        for key, value in current.items():
+            text = f"{value:g}" if key == "time_off_days" else f"${value:,.2f}"
+            self.metrics[key].configure(text=text)
 
         tree = self.chart_widgets["tree"]
         tree.delete(*tree.get_children())
@@ -2632,15 +2780,16 @@ class EmployeeBenefitsApp:
             )
             self._hovertips_notice_shown = True
         chart_type = self.chart_widgets["chart_var"].get()
-        if chart_type == "Payroll":
-            self._launch_payroll_chart()
-            return
-        if chart_type == "Raises and Bonuses":
-            self._launch_raise_bonus_chart()
-            return
-        if chart_type == "Deductions":
-            self._launch_deductions_chart()
-            return
+        with plt.rc_context({"text.usetex": False, "text.parse_math": False}):
+            if chart_type == "Payroll":
+                self._launch_payroll_chart()
+                return
+            if chart_type == "Raises and Bonuses":
+                self._launch_raise_bonus_chart()
+                return
+            if chart_type == "Deductions":
+                self._launch_deductions_chart()
+                return
         messagebox.showerror("Charts", "Unsupported chart type selected.", parent=self.root)
 
     def _apply_light_horizontal_gridlines(self, axis):
@@ -2747,6 +2896,7 @@ class EmployeeBenefitsApp:
             top_entries = [("Unassigned", max(sum(values), 0.0))]
 
         fig, axes = plt.subplots(2, 2, figsize=(14, 9))
+        self.figures.add(fig)
         fig.suptitle("Payroll Dashboard", fontsize=14, fontweight="bold")
 
         payroll_bars = axes[0, 0].bar(years, values, color="#1f77b4")
@@ -2771,8 +2921,8 @@ class EmployeeBenefitsApp:
         )
 
         pie_labels = [name for name, _ in top_entries]
-        pie_values = [amount for _, amount in top_entries]
-        axes[1, 0].pie(pie_values, labels=pie_labels, autopct="%1.1f%%", startangle=90)
+        pie_values = [max(amount, 0) for _, amount in top_entries]
+        self._draw_share(axes[1, 0], pie_values, pie_labels)
         axes[1, 0].set_title("Active Payroll Share by Employee")
 
         latest_year = years[-1]
@@ -2788,6 +2938,14 @@ class EmployeeBenefitsApp:
 
         plt.tight_layout(rect=(0, 0, 1, 0.96))
         plt.show()
+
+    def _draw_share(self, axis, values, labels):
+        if not any(values):
+            axis.set_axis_off()
+            axis.text(0.5, 0.5, "No data yet", ha="center", va="center")
+            return
+        axis.pie(values, labels=labels, autopct="%1.1f%%", startangle=90,
+                 textprops={"usetex": False, "parse_math": False})
 
     def _launch_raise_bonus_chart(self):
         """Launch a raises/bonuses dashboard with mixed subplots and KPI metrics."""
@@ -2831,6 +2989,7 @@ class EmployeeBenefitsApp:
         ]
 
         fig, axes = plt.subplots(2, 2, figsize=(14, 9))
+        self.figures.add(fig)
         fig.suptitle("Raises & Bonuses Dashboard", fontsize=14, fontweight="bold")
 
         (difference_line,) = axes[0, 0].plot(years, yearly_values, marker="o", color="#2ca02c")
@@ -2856,9 +3015,7 @@ class EmployeeBenefitsApp:
 
         pie_labels = list(change_amount_totals.keys())
         pie_values = [max(change_amount_totals[label], 0.0) for label in pie_labels]
-        if sum(pie_values) <= 0:
-            pie_values = [1.0, 0.0]
-        axes[1, 0].pie(pie_values, labels=pie_labels, autopct="%1.1f%%", startangle=90)
+        self._draw_share(axes[1, 0], pie_values, pie_labels)
         axes[1, 0].set_title("Amount Share by Change Type")
 
         top_employee_name = ""
@@ -2938,6 +3095,7 @@ class EmployeeBenefitsApp:
         yearly_values = [round(yearly_monthly_totals[year], 2) for year in years]
 
         fig, axes = plt.subplots(2, 2, figsize=(14, 9))
+        self.figures.add(fig)
         fig.suptitle("Deductions Dashboard", fontsize=14, fontweight="bold")
 
         weekly_deduction_bars = axes[0, 0].bar(deduction_labels, weekly_values, color="#17becf")
@@ -2955,9 +3113,7 @@ class EmployeeBenefitsApp:
         self._attach_line_hovertips(fig, monthly_trend_line, "Monthly Amount Trend", x_labels=years)
 
         pie_values = [value if value > 0 else 0 for value in monthly_values]
-        if sum(pie_values) <= 0:
-            pie_values = [1.0] + [0.0 for _ in deduction_labels[1:]]
-        axes[1, 0].pie(pie_values, labels=deduction_labels, autopct="%1.1f%%", startangle=90)
+        self._draw_share(axes[1, 0], pie_values, deduction_labels)
         axes[1, 0].set_title("Monthly Amount Share by Type")
 
         total_monthly = round(sum(monthly_values), 2)
@@ -2982,10 +3138,25 @@ class EmployeeBenefitsApp:
 
 def create_gui():
     """Create and run the tabbed employee benefits manager."""
-    window = tk.Tk()
-    app = EmployeeBenefitsApp(window)
-    for tab_key in TAB_KEYS:
-        app._clear_form(tab_key, refresh=False)
+    try:
+        window = tk.Tk()
+    except tk.TclError:
+        LOGGER.error("Tk is unavailable. Check your desktop and Tk installation.")
+        return
+    window.withdraw()
+
+    def report_callback_error(error_type, _value, _traceback):
+        LOGGER.error("GUI action failed (%s).", error_type.__name__)
+        messagebox.showerror("Action failed", "Check your input and file permissions before retrying.", parent=window)
+
+    window.report_callback_exception = report_callback_error
+    try:
+        EmployeeBenefitsApp(window)
+    except (*STORE_ERRORS, tk.TclError):
+        messagebox.showerror("Startup failed", "Check PRIVATE records, file permissions and the installed theme.")
+        window.destroy()
+        return
+    window.deiconify()
     window.mainloop()
 
 

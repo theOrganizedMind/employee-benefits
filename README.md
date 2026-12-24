@@ -10,13 +10,10 @@ deductions, raises/bonuses, reminders, charts, and a dedicated Gantt timeline vi
   imports/exports, reminders, charts, and settings.
 - **employee.py**: Defines the `Employee` class and its compensation and
   insurance calculations.
-- **json_files/employee_details.json**: Private employee configuration used
-  when it exists.
-- **employee_details_public.json**: Public fallback employee configuration.
-- **json_files/employee_benefits_records.json**: Persistent GUI data store for
+- **json_files/employee_benefits_records_private.json**: Persistent GUI data store for
   app records and settings (private).
-- **employee_benefits_records_public.json**: Public fallback records store used
-  when private records are unavailable.
+- **data/employee_benefits_records_public.json**: Published fictional demo records.
+- **json_files/employee_benefits_records_public.json**: Local PUBLIC edits and settings.
 - **payroll.py**: Standalone payroll totals example using its employee map.
 - **tests/test_employee_benefits.py**: Pytest unit and GUI interaction tests.
 - **requirements.txt**: Dependency list (includes `pytest`, `matplotlib`,
@@ -40,14 +37,37 @@ deductions, raises/bonuses, reminders, charts, and a dedicated Gantt timeline vi
 
 ### Employee Benefits GUI
 
+**Existing users:** Before running this version, close the app and rename
+`json_files/employee_benefits_records.json` to
+`json_files/employee_benefits_records_private.json`. Do not overwrite an existing
+destination. The records format is unchanged.
+
 Run the application from the project directory:
 
 ```sh
 python employee_benefits.py
 ```
 
+### Try the demo without a database
+
+The app uses local JSON. It always opens **PRIVATE**, which starts empty if
+there is no private records file. Select **Open PUBLIC examples**
+and confirm to explore sample records. Try selecting an employee in **Admin**,
+editing the notes, and clicking **Update**. PUBLIC changes are saved locally,
+not to the published examples. To reset the demo, close the app and remove
+only `json_files/employee_benefits_records_public.json`.
+
+Use **only fictional information** in PUBLIC. Stop screen sharing before
+returning to PRIVATE. Switching discards unsaved forms. Use Ctrl+Tab to
+navigate. Imports are PRIVATE only; exports in both modes are unmasked.
+Keep exports and `json_files/` out of version control. The workspace switch
+does not encrypt files or provide access control.
+
 The GUI includes these tabs:
 
+- **Dashboard**
+  - Current-year benefits totals, active employee count and upcoming reminders
+  - Refreshing the dashboard or charts does not save data
 - **Time Off**
   - Track Vacation, Sick, and Not Paid requests
   - Automatically calculate duration from Start/End dates
@@ -76,12 +96,6 @@ The GUI includes these tabs:
     Termination Date, and click **Update**. The date stays blank after restarting.
   - Includes **Driver List** export for active employees with title `Driver`
   - Import/export CSV and XLSX, plus downloadable templates
-- **Settings**
-  - Configure preset defaults:
-    - Default Vacation Hours
-    - Default Sick Hours
-    - Default Employer Contribution
-  - Presets are persisted and used by forms and annual resets
 - **Reminders**
   - Show upcoming time off and hire-date anniversaries
   - Export reminder view to CSV/XLSX
@@ -97,6 +111,11 @@ The GUI includes these tabs:
   - Displays a dedicated Time Off Gantt timeline using an in-app canvas view
   - Shows one daily tick across the next 30 days starting from today
   - Includes a Time Off detail treeview below the chart
+
+- **Settings**
+  - Save a theme and table date format separately in each workspace
+  - Set default vacation hours, sick hours and employer contribution for
+    forms and annual resets. Forms and files keep YYYY-MM-DD dates.
 
 Employee name fields use autosuggest after at least 5 typed characters.
 Date fields use `tkcalendar` when available, with `YYYY-MM-DD` entry fallback.
